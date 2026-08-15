@@ -1,0 +1,8 @@
+streamlit
+pandas
+pdfplumber
+pydantic
+groq
+python-jobspy
+duckduckgo_search
+httpx
