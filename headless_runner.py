@@ -1,6 +1,7 @@
 import os
 import json
 import sqlite3
+import pandas as pd
 import pdfplumber
 import httpx
 from datetime import datetime
@@ -97,21 +98,29 @@ def run_headless_pipeline():
                     search_term=term,
                     location=loc,
                     results_wanted=15,
-                    hours_old=48
+                    hours_old=48,
+                    linkedin_fetch_description=True  # without this, LinkedIn rows come back with
+                                                      # empty/near-empty descriptions, so the LLM
+                                                      # has nothing to evaluate fit against
                 )
                 if not df.empty:
                     for _, r in df.iterrows():
+                        def clean(val):
+                            return "" if pd.isna(val) else str(val).strip()
+
                         scraped_jobs.append({
-                            "title": str(r.get("title", "")),
-                            "company": str(r.get("company", "")),
-                            "location": str(r.get("location", "")),
-                            "job_url": str(r.get("job_url", "")),
-                            "description": str(r.get("description", "")),
-                            "source": str(r.get("site", ""))
+                            "title": clean(r.get("title", "")),
+                            "company": clean(r.get("company", "")),
+                            "location": clean(r.get("location", "")),
+                            "job_url": clean(r.get("job_url", "")),
+                            "description": clean(r.get("description", "")),
+                            "source": clean(r.get("site", ""))
                         })
             except Exception as e:
                 print(f"Error scraping {term} in {loc}: {e}")
-                
+
+    print(f"Scraped {len(scraped_jobs)} total jobs across all searches.")
+
     # 3. Evaluate & Alert
     for j in scraped_jobs:
         if not j['job_url'] or is_job_processed(j['job_url']) or len(j['description']) < 50:
@@ -124,7 +133,8 @@ def run_headless_pipeline():
             response_format={"type": "json_object"}
         )
         fit = JobEvaluation.model_validate_json(eval_res.choices[0].message.content)
-        
+        print(f"[{fit.fit_score}% | {fit.recommendation}] {j['title']} @ {j['company']}")
+
         save_job_record(j['job_url'], j['title'], j['company'], j['location'], fit.fit_score, fit.model_dump(), fit.recommendation, j['source'])
         
         if fit.fit_score >= MIN_FIT_SCORE and fit.recommendation.upper() == "APPLY":
