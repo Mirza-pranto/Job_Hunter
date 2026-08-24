@@ -75,10 +75,18 @@ def run_headless_pipeline():
     client = Groq(api_key=os.getenv("GROQ_API_KEY"))
     
     # 1. Parse CV
-    cv_text = ""
-    with pdfplumber.open(CV_PATH) as pdf:
-        for p in pdf.pages:
-            cv_text += (p.extract_text() or "") + "\n"
+    cv_text = os.environ.get("CV_TEXT")
+    try:
+        pdf_text = ""
+        with pdfplumber.open(CV_PATH) as pdf:
+            for p in pdf.pages:
+                pdf_text += (p.extract_text() or "") + "\n"
+        cv_text = pdf_text
+    except FileNotFoundError:
+        if not cv_text:
+            raise FileNotFoundError(
+                f"CV file not found at {CV_PATH} and CV_TEXT is not set"
+            ) from None
             
     cv_prompt = f"Analyze CV: {cv_text}"
     cv_res = client.chat.completions.create(

@@ -1,0 +1,7 @@
+.streamlit/secrets.toml
+__pycache__/
+*.py[cod]
+*.sqlite
+*.sqlite3
+*.db
+*.pdf

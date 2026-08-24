@@ -9,26 +9,7 @@ from datetime import datetime
 from pydantic import BaseModel, Field, field_validator
 from groq import Groq
 from jobspy import scrape_jobs
-
-# -------------------------------------------------------------------
-# Compatibility patch for a confirmed upstream jobspy bug:
-# scrape_jobs() unconditionally calls scraper_class(proxies=..., ca_cert=...,
-# user_agent=...) for every site, but jobspy.bdjobs.BDJobs.__init__() was
-# never updated to accept `user_agent`, so every BDJobs search crashes with
-# "BDJobs.__init__() got an unexpected keyword argument 'user_agent'".
-# This patches the constructor to accept & discard that argument instead.
-# Safe no-op if a future jobspy release fixes this upstream.
-try:
-    import inspect
-    from jobspy.bdjobs import BDJobs as _BDJobsScraper
-
-    _bdjobs_original_init = _BDJobsScraper.__init__
-    if "user_agent" not in inspect.signature(_bdjobs_original_init).parameters:
-        def _bdjobs_patched_init(self, *args, user_agent=None, **kwargs):
-            return _bdjobs_original_init(self, *args, **kwargs)
-        _BDJobsScraper.__init__ = _bdjobs_patched_init
-except Exception:
-    pass  # If jobspy's internals change shape entirely, don't block app startup
+from bdjobs_patch import scrape_bdjobs
 
 # -------------------------------------------------------------------
 # 1. Page Configuration & Setup
@@ -160,6 +141,13 @@ def extract_pdf_text(file_bytes) -> str:
     return text.strip()
 
 def parse_cv(cv_text: str) -> CVSummary:
+    raw_text = (cv_text or "").strip()
+    if len(raw_text) < 50:
+        raise ValueError(
+            "PDF text extraction returned little or no text — this may be a "
+            "scanned/image-based PDF that needs OCR, or the file may be corrupted/protected"
+        )
+
     base_prompt = f"""
     Analyze the following CV text. Extract these fields and return them as a single flat JSON object:
     - candidate_name (string)
@@ -173,23 +161,37 @@ def parse_cv(cv_text: str) -> CVSummary:
     You MUST return output strictly matching that shape. years_of_experience MUST be a bare number, never a nested object.
 
     CV Text:
-    {cv_text}
+    {raw_text}
     """
 
     last_error = None
     for attempt in range(2):
-        prompt = base_prompt
+        prompt_text = raw_text if attempt == 0 else raw_text[:6000]
+        prompt = base_prompt.replace(raw_text, prompt_text, 1)
         if attempt == 1:
-            prompt += f"\n\nYour previous response was invalid: {last_error}\nReturn ONLY valid JSON matching the exact shape shown above, with years_of_experience as a single integer."
+            prompt += "\n\nReturn ONLY valid JSON matching the exact shape shown above, with years_of_experience as a single integer."
 
-        res = groq_client.chat.completions.create(
-            model="openai/gpt-oss-20b",
-            messages=[{"role": "user", "content": prompt}],
-            response_format={"type": "json_object"},
-            temperature=0.1
+        print(
+            f"CV raw_text length: {len(prompt_text)}; "
+            f"preview: {prompt_text[:300]!r}"
         )
         try:
-            return CVSummary.model_validate_json(res.choices[0].message.content)
+            request = {
+                "model": "openai/gpt-oss-120b",
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.1,
+                "max_tokens": 2000,
+            }
+            if attempt == 0:
+                request["response_format"] = {"type": "json_object"}
+            res = groq_client.chat.completions.create(**request)
+            content = (res.choices[0].message.content or "").strip()
+            if not content:
+                raise ValueError("Groq returned an empty CV response")
+            if content.startswith("```"):
+                content = content.removeprefix("```json").removeprefix("```")
+                content = content.removesuffix("```").strip()
+            return CVSummary.model_validate_json(content)
         except Exception as e:
             last_error = e
             continue
@@ -221,7 +223,7 @@ def evaluate_job(cv_data: CVSummary, description: str) -> JobEvaluation:
     You MUST return the output strictly in JSON format matching the schema.
     """
     res = groq_client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
+        model="openai/gpt-oss-120b",
         messages=[{"role": "user", "content": prompt}],
         response_format={"type": "json_object"},
         temperature=0.1
@@ -298,6 +300,7 @@ with st.sidebar:
     st.subheader("3. System Status")
     st.markdown(f"**Groq API Key:** {'✅ Active' if groq_api_key else '❌ Missing'}")
     st.markdown(f"**Telegram Bot:** {'✅ Configured' if telegram_token and telegram_chat_id else '⚠️ Optional/Unconfigured'}")
+    st.markdown("**BDJobs Scraper:** ✅ Local API scraper")
 
 # -------------------------------------------------------------------
 # 7. Main Dashboard Interface
@@ -393,7 +396,19 @@ with tab2:
                         "usa", "us", "united states", "uruguay", "venezuela", "vietnam", "worldwide"
                     ]
 
+                    city_to_country = {
+                        "dhaka": "bangladesh",
+                        "chittagong": "bangladesh",
+                        "sylhet": "bangladesh",
+                        "dubai": "united arab emirates",
+                        "abu dhabi": "united arab emirates",
+                        "sharjah": "united arab emirates",
+                    }
                     jobspy_loc = loc.lower().strip()
+                    for city, country in city_to_country.items():
+                        if city in jobspy_loc:
+                            jobspy_loc = country
+                            break
                     if is_remote_flag or jobspy_loc not in valid_jobspy_countries:
                         jobspy_loc = "worldwide"
 
@@ -441,13 +456,11 @@ with tab2:
                     is_bd_flag = any(k in loc_lower for k in ["dhaka", "bangladesh", "chittagong", "sylhet"])
                     is_uae_flag = any(k in loc_lower for k in ["dubai", "uae", "united arab emirates", "abu dhabi", "sharjah"])
 
-                    # --- 3. Scrape BDJobs natively via JobSpy (Bangladesh-market searches only) ---
+                    # --- 3. Scrape BDJobs via the repo-local API scraper ---
                     if is_bd_flag:
                         try:
-                            bdjobs_df = scrape_jobs(
-                                site_name=["bdjobs"],
+                            bdjobs_df = scrape_bdjobs(
                                 search_term=term,
-                                location=loc,
                                 results_wanted=10
                             )
 
@@ -455,23 +468,9 @@ with tab2:
                             status_container.write(f"ℹ️ **BDJobs:** Found {raw_count} raw jobs for '{term}' in {loc}.")
 
                             if not bdjobs_df.empty:
-                                def clean(val):
-                                    return "" if pd.isna(val) else str(val).strip()
-
-                                valid_count = 0
                                 for _, r in bdjobs_df.iterrows():
-                                    url = clean(r.get("job_url", ""))
-                                    if url:
-                                        valid_count += 1
-                                        scraped_jobs.append({
-                                            "title": clean(r.get("title", "")),
-                                            "company": clean(r.get("company", "")),
-                                            "location": clean(r.get("location", "")) or loc,
-                                            "job_url": url,
-                                            "description": clean(r.get("description", "")),
-                                            "source": "bdjobs"
-                                        })
-                                status_container.write(f"  ↳ {valid_count} passed the filter.")
+                                    scraped_jobs.append(r.to_dict())
+                                status_container.write(f"  ↳ {raw_count} passed the filter.")
                         except Exception as e:
                             status_container.write(f"⚠️ Error scraping BDJobs for {term} in {loc}: {e}")
 
@@ -538,15 +537,6 @@ with tab2:
                         except Exception as e:
                             status_container.write(f"⚠️ Error scraping Indeed UAE for {term}: {e}")
 
-            # --- PROTECT THE API: Cap the jobs ---
-            MAX_JOBS_TO_EVALUATE = 10
-
-            if len(scraped_jobs) > MAX_JOBS_TO_EVALUATE:
-                import random
-                random.shuffle(scraped_jobs)
-                scraped_jobs = scraped_jobs[:MAX_JOBS_TO_EVALUATE]
-                status_container.write(f"🛑 Capped at {len(scraped_jobs)} jobs to prevent Groq API overload.")
-
             # --- Step 2: Filter Duplicates & Protect API ---
             if not scraped_jobs:
                 status_container.error("❌ No jobs were scraped to evaluate.")
@@ -568,7 +558,7 @@ with tab2:
                 st.stop()
 
             # Cap maximum jobs to avoid API rate limits
-            MAX_JOBS_TO_EVALUATE = 5
+            MAX_JOBS_TO_EVALUATE = 10
             jobs_to_process = new_jobs[:MAX_JOBS_TO_EVALUATE]
             status_container.write(f"⚙️ **Processing {len(jobs_to_process)} new job(s) with Groq AI...**")
 

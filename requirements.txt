@@ -6,3 +6,4 @@ groq
 python-jobspy
 duckduckgo_search
 httpx
+beautifulsoup4
