@@ -22,11 +22,11 @@ class CVSummary(BaseModel):
     profile_summary: str
 
 class JobEvaluation(BaseModel):
-    fit_score: int
+    fit_score: int = Field(alias="match_score")
     summary_bullets: list[str]
     matching_skills: list[str]
     missing_skills: list[str]
-    recommendation: str
+    recommendation: str = Field(alias="reason")
 
 def init_db():
     conn = sqlite3.connect(DB_PATH)
@@ -143,7 +143,10 @@ def run_headless_pipeline():
         eval_prompt = (
             f"Evaluate fit between Candidate CV: {cv_summary.model_dump_json()} "
             f"and Job: {j['description']}\n"
-            "Please return the evaluation in JSON format."
+            "Please return the evaluation in JSON format. "
+            "You MUST return exactly these JSON keys: match_score (integer), "
+            "reason (string), summary_bullets (list of strings), "
+            "matching_skills (list of strings), and missing_skills (list of strings)."
         )
         eval_res = client.chat.completions.create(
             model="openai/gpt-oss-20b",
@@ -151,7 +154,11 @@ def run_headless_pipeline():
             response_format={"type": "json_object"},
             max_tokens=2048
         )
-        fit = JobEvaluation.model_validate_json(eval_res.choices[0].message.content)
+        try:
+            fit = JobEvaluation.model_validate_json(eval_res.choices[0].message.content)
+        except Exception as e:
+            print(f"Warning: skipping job due to invalid AI evaluation: {e}")
+            continue
         print(f"[{fit.fit_score}% | {fit.recommendation}] {j['title']} @ {j['company']}")
 
         save_job_record(j['job_url'], j['title'], j['company'], j['location'], fit.fit_score, fit.model_dump(), fit.recommendation, j['source'])
