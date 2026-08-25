@@ -88,7 +88,12 @@ def run_headless_pipeline():
                 f"CV file not found at {CV_PATH} and CV_TEXT is not set"
             ) from None
             
-    cv_prompt = f"Analyze CV: {cv_text}\nPlease return the output in JSON format."
+    cv_prompt = (
+        f"Analyze CV: {cv_text}\n"
+        "Please return the output in JSON format. "
+        "Use exactly these JSON keys: candidate_name, core_skills, "
+        "years_of_experience, and profile_summary."
+    )
     cv_res = client.chat.completions.create(
         model="openai/gpt-oss-20b",
         messages=[{"role": "user", "content": cv_prompt}],
