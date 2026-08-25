@@ -4,9 +4,11 @@ import sqlite3
 import pandas as pd
 import pdfplumber
 import httpx
+import random
+import concurrent.futures
 from datetime import datetime
 from pydantic import BaseModel, Field
-from groq import Groq
+from openai import OpenAI
 from jobspy import scrape_jobs
 
 DB_PATH = "jobs_database.sqlite"
@@ -72,8 +74,48 @@ def save_job_record(job_url, title, company, location, score, summary, rec, sour
 
 def run_headless_pipeline():
     init_db()
-    client = Groq(api_key=os.getenv("GROQ_API_KEY"))
     
+    # Setup our pool of free AI clients using the OpenAI universal format
+    AI_PROVIDERS = [
+        {
+            "name": "Groq",
+            "client": OpenAI(
+                api_key=os.getenv("GROQ_API_KEY"), 
+                base_url="https://api.groq.com/openai/v1"
+            ) if os.getenv("GROQ_API_KEY") else None,
+            "model": "llama-3.1-8b-instant"
+        },
+        {
+            "name": "Gemini",
+            "client": OpenAI(
+                api_key=os.getenv("GEMINI_API_KEY"), 
+                base_url="https://generativelanguage.googleapis.com/v1beta/openai/"
+            ) if os.getenv("GEMINI_API_KEY") else None,
+            "model": "gemini-1.5-flash"
+        }
+    ]
+    
+    # Remove any providers where the user forgot to supply an API key
+    active_providers = [p for p in AI_PROVIDERS if p["client"] is not None]
+    if not active_providers:
+        raise ValueError("No AI APIs configured! Please set GROQ_API_KEY or GEMINI_API_KEY in your environment.")
+
+    # A helper function that tries our APIs one by one until one succeeds
+    def get_ai_json_response(prompt, max_tokens=2048):
+        for provider in active_providers:
+            try:
+                res = provider["client"].chat.completions.create(
+                    model=provider["model"],
+                    messages=[{"role": "user", "content": prompt}],
+                    response_format={"type": "json_object"},
+                    max_tokens=max_tokens
+                )
+                return res.choices[0].message.content, provider["name"]
+            except Exception as e:
+                print(f"⚠️ {provider['name']} failed ({str(e)[:40]}...). Switching to next API.")
+                continue
+        raise Exception("All AI APIs failed!")
+
     # 1. Parse CV
     cv_text = os.environ.get("CV_TEXT")
     try:
@@ -84,9 +126,7 @@ def run_headless_pipeline():
         cv_text = pdf_text
     except FileNotFoundError:
         if not cv_text:
-            raise FileNotFoundError(
-                f"CV file not found at {CV_PATH} and CV_TEXT is not set"
-            ) from None
+            raise FileNotFoundError(f"CV file not found at {CV_PATH} and CV_TEXT is not set") from None
             
     cv_prompt = (
         f"Analyze CV: {cv_text}\n"
@@ -94,13 +134,11 @@ def run_headless_pipeline():
         "Use exactly these JSON keys: candidate_name, core_skills, "
         "years_of_experience, and profile_summary."
     )
-    cv_res = client.chat.completions.create(
-        model="openai/gpt-oss-20b",
-        messages=[{"role": "user", "content": cv_prompt}],
-        response_format={"type": "json_object"},
-        max_tokens=4096
-    )
-    cv_summary = CVSummary.model_validate_json(cv_res.choices[0].message.content)
+    
+    # Send CV to whichever API is ready
+    cv_json_str, cv_provider = get_ai_json_response(cv_prompt, max_tokens=4096)
+    cv_summary = CVSummary.model_validate_json(cv_json_str)
+    print(f"📄 CV successfully parsed using {cv_provider}.")
     
     # 2. Fetch Jobs
     scraped_jobs = []
@@ -108,16 +146,17 @@ def run_headless_pipeline():
         for loc in SEARCH_LOCATIONS:
             try:
                 jobs = scrape_jobs(
-                    site_name=["indeed", "linkedin"],
+                    site_name=["indeed", "linkedin", "bdjobs"],
                     search_term=term,
                     location=loc,
                     results_wanted=15,
                     hours_old=48,
-                    linkedin_fetch_description=True  # without this, LinkedIn rows come back with
-                                                      # empty/near-empty descriptions, so the LLM
-                                                      # has nothing to evaluate fit against
+                    linkedin_fetch_description=True
                 )
+                
+                # Take top 5 from each site per search
                 jobs = jobs.groupby('site').head(5)
+                
                 if not jobs.empty:
                     for _, r in jobs.iterrows():
                         def clean(val):
@@ -134,13 +173,22 @@ def run_headless_pipeline():
             except Exception as e:
                 print(f"Error scraping {term} in {loc}: {e}")
 
-    print(f"Scraped {len(scraped_jobs)} total jobs across all searches.")
+    print(f"🔍 Scraped {len(scraped_jobs)} total jobs across all searches.")
 
-    # 3. Evaluate & Alert
+    # 3. Filter for NEW jobs only
+    new_jobs = []
     for j in scraped_jobs:
-        if not j['job_url'] or is_job_processed(j['job_url']) or len(j['description']) < 50:
-            continue
-            
+        if j['job_url'] and len(j['description']) >= 50 and not is_job_processed(j['job_url']):
+            new_jobs.append(j)
+
+    print(f"🧹 Filtered: {len(scraped_jobs) - len(new_jobs)} duplicate/invalid jobs. {len(new_jobs)} new jobs to evaluate.")
+
+    # Shuffle to mix platforms and take top 15 (We can afford more now with 2 APIs!)
+    random.shuffle(new_jobs)
+    jobs_to_evaluate = new_jobs[:15]
+
+    # Worker function for concurrent evaluation
+    def evaluate_job(j):
         eval_prompt = (
             f"Evaluate fit between Candidate CV: {cv_summary.model_dump_json()} "
             f"and Job: {j['description']}\n"
@@ -149,31 +197,49 @@ def run_headless_pipeline():
             "reason (string), summary_bullets (list of strings), "
             "matching_skills (list of strings), and missing_skills (list of strings)."
         )
-        eval_res = client.chat.completions.create(
-            model="openai/gpt-oss-20b",
-            messages=[{"role": "user", "content": eval_prompt}],
-            response_format={"type": "json_object"},
-            max_tokens=2048
-        )
         try:
-            fit = JobEvaluation.model_validate_json(eval_res.choices[0].message.content)
+            # Use our fallback function for every single job evaluation
+            eval_json_str, provider_used = get_ai_json_response(eval_prompt, 2048)
+            fit = JobEvaluation.model_validate_json(eval_json_str)
+            return j, fit, provider_used
         except Exception as e:
             print(f"Warning: skipping job due to invalid AI evaluation: {e}")
-            continue
-        print(f"[{fit.fit_score}% | {fit.recommendation}] {j['title']} @ {j['company']}")
+            return j, None, None
 
+    # 4. Evaluate Concurrently
+    results = []
+    if jobs_to_evaluate:
+        print(f"⚙️ Processing {len(jobs_to_evaluate)} jobs concurrently...")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
+            future_to_job = {executor.submit(evaluate_job, j): j for j in jobs_to_evaluate}
+            for future in concurrent.futures.as_completed(future_to_job):
+                results.append(future.result())
+
+    # 5. Save and Send Alerts
+    for j, fit, provider_used in results:
+        if not fit:
+            continue
+            
+        print(f"✅ Saved: Score {fit.fit_score}% - {j['title']} @ {j['company']} (via {provider_used})")
+        
         save_job_record(j['job_url'], j['title'], j['company'], j['location'], fit.fit_score, fit.model_dump(), fit.recommendation, j['source'])
         
-        if fit.fit_score >= MIN_FIT_SCORE and fit.recommendation.upper() == "APPLY":
+        if fit.fit_score >= MIN_FIT_SCORE:
             msg = (
                 f"🎯 *New Job Alert!* ({fit.fit_score}% Match)\n\n"
                 f"*Title:* {j['title']}\n*Company:* {j['company']}\n"
+                f"*Source:* {j['source'].capitalize()}\n"
+                f"*AI Match:* Evaluated via {provider_used}\n"
                 f"👉 [Apply Now]({j['job_url']})"
             )
-            httpx.post(
-                f"https://api.telegram.org/bot{os.getenv('TELEGRAM_BOT_TOKEN')}/sendMessage",
-                json={"chat_id": os.getenv("TELEGRAM_CHAT_ID"), "text": msg, "parse_mode": "Markdown"}
-            )
+            try:
+                httpx.post(
+                    f"https://api.telegram.org/bot{os.getenv('TELEGRAM_BOT_TOKEN')}/sendMessage",
+                    json={"chat_id": os.getenv("TELEGRAM_CHAT_ID"), "text": msg, "parse_mode": "Markdown"}
+                )
+                print(f"📨 Alert sent — {fit.fit_score}% match!")
+            except Exception as e:
+                print(f"Failed to send telegram alert: {e}")
 
 if __name__ == "__main__":
     run_headless_pipeline()
