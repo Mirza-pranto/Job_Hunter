@@ -3,7 +3,7 @@ pandas
 pdfplumber
 pydantic
 groq
-python-jobspy
+python-jobspy==1.1.82
 duckduckgo_search
 httpx
 beautifulsoup4
