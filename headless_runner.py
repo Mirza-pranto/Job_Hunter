@@ -142,9 +142,10 @@ def run_headless_pipeline():
             
         eval_prompt = f"Evaluate fit between Candidate CV: {cv_summary.model_dump_json()} and Job: {j['description']}"
         eval_res = client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
+            model="openai/gpt-oss-20b",
             messages=[{"role": "user", "content": eval_prompt}],
-            response_format={"type": "json_object"}
+            response_format={"type": "json_object"},
+            max_tokens=2048
         )
         fit = JobEvaluation.model_validate_json(eval_res.choices[0].message.content)
         print(f"[{fit.fit_score}% | {fit.recommendation}] {j['title']} @ {j['company']}")
