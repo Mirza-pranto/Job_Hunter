@@ -140,7 +140,11 @@ def run_headless_pipeline():
         if not j['job_url'] or is_job_processed(j['job_url']) or len(j['description']) < 50:
             continue
             
-        eval_prompt = f"Evaluate fit between Candidate CV: {cv_summary.model_dump_json()} and Job: {j['description']}"
+        eval_prompt = (
+            f"Evaluate fit between Candidate CV: {cv_summary.model_dump_json()} "
+            f"and Job: {j['description']}\n"
+            "Please return the evaluation in JSON format."
+        )
         eval_res = client.chat.completions.create(
             model="openai/gpt-oss-20b",
             messages=[{"role": "user", "content": eval_prompt}],
