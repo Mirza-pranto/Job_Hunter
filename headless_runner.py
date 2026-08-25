@@ -92,7 +92,8 @@ def run_headless_pipeline():
     cv_res = client.chat.completions.create(
         model="openai/gpt-oss-20b",
         messages=[{"role": "user", "content": cv_prompt}],
-        response_format={"type": "json_object"}
+        response_format={"type": "json_object"},
+        max_tokens=4096
     )
     cv_summary = CVSummary.model_validate_json(cv_res.choices[0].message.content)
     
