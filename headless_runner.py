@@ -107,8 +107,8 @@ def run_headless_pipeline():
     for term in SEARCH_KEYWORDS:
         for loc in SEARCH_LOCATIONS:
             try:
-                df = scrape_jobs(
-                    site_name=["indeed", "glassdoor", "linkedin"],
+                jobs = scrape_jobs(
+                    site_name=["indeed", "linkedin"],
                     search_term=term,
                     location=loc,
                     results_wanted=15,
@@ -117,8 +117,9 @@ def run_headless_pipeline():
                                                       # empty/near-empty descriptions, so the LLM
                                                       # has nothing to evaluate fit against
                 )
-                if not df.empty:
-                    for _, r in df.iterrows():
+                jobs = jobs.groupby('site').head(5)
+                if not jobs.empty:
+                    for _, r in jobs.iterrows():
                         def clean(val):
                             return "" if pd.isna(val) else str(val).strip()
 
