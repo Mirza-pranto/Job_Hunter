@@ -90,7 +90,7 @@ def run_headless_pipeline():
             
     cv_prompt = f"Analyze CV: {cv_text}"
     cv_res = client.chat.completions.create(
-        model="llama-3.1-8b-instant",
+        model="llama3-8b-8192",
         messages=[{"role": "user", "content": cv_prompt}],
         response_format={"type": "json_object"}
     )
