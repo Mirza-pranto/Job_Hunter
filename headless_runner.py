@@ -108,7 +108,7 @@ def run_headless_pipeline():
         for loc in SEARCH_LOCATIONS:
             try:
                 df = scrape_jobs(
-                    site_name=["linkedin", "bdjobs"],
+                    site_name=["indeed", "glassdoor", "linkedin"],
                     search_term=term,
                     location=loc,
                     results_wanted=15,
